@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: chatwave-nexus
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: ADMIN_CODE
+        value: CHATWAVE-ADMIN-2025
+      - key: NODE_ENV
+        value: production
