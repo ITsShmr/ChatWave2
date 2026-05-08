@@ -1,6 +1,6 @@
 {
   "name": "chatwave-nexus-server",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "ChatWave Nexus — Server",
   "main": "server.js",
   "scripts": {
