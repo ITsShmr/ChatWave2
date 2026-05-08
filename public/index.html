@@ -2,7 +2,9 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
 <title>ChatWave Nexus</title>
 <script src="/socket.io/socket.io.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
@@ -916,10 +918,25 @@ function initSocket(opts){
   /* ════ WEBRTC — voice-peers: انتظر الـ stream ثم ابدأ الاتصال ════ */
   socket.on('voice-peers',async({channelId,peers:pIds})=>{
     if(channelId!==currentVoiceId)return;
+    // انتظر حتى يكون localStream جاهزاً (max 8 ثوانٍ)
     let waited=0;
-    while(!localStream&&waited<6000){await new Promise(r=>setTimeout(r,100));waited+=100;}
+    while(!localStream&&waited<8000){await new Promise(r=>setTimeout(r,100));waited+=100;}
+    if(!localStream){console.warn('[Voice] No localStream after waiting, continuing anyway');} 
     await new Promise(r=>setTimeout(r,300));
+    // الشخص الجديد يبدأ الاتصال مع الموجودين
     pIds.forEach(pid=>startCall(pid,true));
+  });
+
+  /* ════ WEBRTC — peer-joined: شخص جديد دخل، نبدأ اتصال معه أيضاً ════ */
+  socket.on('peer-joined',async({peerId,channelId})=>{
+    if(channelId!==currentVoiceId)return;
+    console.log('[WebRTC] New peer joined:',peerId,'- initiating call');
+    // انتظر localStream
+    let waited=0;
+    while(!localStream&&waited<8000){await new Promise(r=>setTimeout(r,100));waited+=100;}
+    await new Promise(r=>setTimeout(r,200));
+    // الشخص الموجود يبدأ اتصال مع الشخص الجديد أيضاً
+    startCall(peerId,true);
   });
 
   /* ════ WEBRTC — offer: الطرف المستجيب ════ */
@@ -927,26 +944,71 @@ function initSocket(opts){
     console.log('[WebRTC] Got offer from',from);
     // انتظر localStream
     let waited=0;
-    while(!localStream&&waited<6000){await new Promise(r=>setTimeout(r,100));waited+=100;}
+    while(!localStream&&waited<8000){await new Promise(r=>setTimeout(r,100));waited+=100;}
+
+    // لو الاتصال موجود ومتصل، تجاهل الـ offer
+    if(peers[from]){
+      const st=peers[from].connectionState||peers[from].iceConnectionState;
+      if(st==='connected'||st==='completed'){
+        console.log('[WebRTC] Already connected, ignoring duplicate offer from',from);
+        return;
+      }
+    }
 
     let pc=peers[from];
     if(!pc||pc.signalingState==='closed'){
       pc=startCall(from,false);
     }
     try{
+      // تجنب مشكلة "wrong state" عند تلقي offer
+      if(pc.signalingState!=='stable'&&pc.signalingState!=='have-remote-offer'){
+        console.warn('[WebRTC] Bad signalingState:',pc.signalingState,'resetting peer');
+        pc=startCall(from,false);
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(offer));
       const answer=await pc.createAnswer();
       answer.sdp=forceOpusMaxQuality(answer.sdp);
       await pc.setLocalDescription(answer);
-      socket.emit('answer',{to:from,answer:pc.localDescription});
+      if(socket)socket.emit('answer',{to:from,answer:pc.localDescription});
       console.log('[WebRTC] Sent answer to',from);
     }catch(err){
       console.error('[WebRTC] Answer failed:',err);
     }
   });
 
-  socket.on('answer',async({from,answer})=>{if(peers[from])try{await peers[from].setRemoteDescription(new RTCSessionDescription(answer));}catch(e){console.error('[WebRTC] setRemoteDescription answer failed:',e);}});
-  socket.on('ice',async({from,candidate})=>{if(peers[from])try{await peers[from].addIceCandidate(candidate);}catch(e){}});
+  socket.on('answer',async({from,answer})=>{
+    if(peers[from]){
+      try{
+        if(peers[from].signalingState==='have-local-offer'){
+          await peers[from].setRemoteDescription(new RTCSessionDescription(answer));
+        }else{
+          console.warn('[WebRTC] Ignoring answer, state:',peers[from].signalingState);
+        }
+      }catch(e){console.error('[WebRTC] setRemoteDescription answer failed:',e);}
+    }
+  });
+
+  // قائمة انتظار ICE candidates لحالة وصولها قبل remote description
+  const iceCandidateQueue={};
+  socket.on('ice',async({from,candidate})=>{
+    if(peers[from]){
+      try{
+        if(peers[from].remoteDescription&&peers[from].remoteDescription.type){
+          await peers[from].addIceCandidate(candidate);
+          // شغّل أي candidates كانت في الانتظار
+          if(iceCandidateQueue[from]&&iceCandidateQueue[from].length){
+            while(iceCandidateQueue[from].length){
+              try{await peers[from].addIceCandidate(iceCandidateQueue[from].shift());}catch(e){}
+            }
+          }
+        }else{
+          // ضع في الانتظار
+          if(!iceCandidateQueue[from])iceCandidateQueue[from]=[];
+          iceCandidateQueue[from].push(candidate);
+        }
+      }catch(e){}
+    }
+  });
 
   socket.on('peer-disconnected',id=>{
     if(peers[id]){if(peers[id]._audioEl){peers[id]._audioEl.srcObject=null;peers[id]._audioEl.remove();}peers[id].close();delete peers[id];}
@@ -1050,16 +1112,31 @@ function joinChannel(channelId){
   renderChannels(allChannels);socket.emit('join-channel',{channelId});
 }
 
-/* ════ iOS AUDIO UNLOCK ════ */
+/* ════ iOS/Android AUDIO UNLOCK — محسّن ════ */
 let _audioUnlocked=false;
 function unlockAudioContext(){
   if(_audioUnlocked)return;_audioUnlocked=true;
-  try{const tmp=new(window.AudioContext||window.webkitAudioContext)();const buf=tmp.createBuffer(1,1,22050);const src=tmp.createBufferSource();src.buffer=buf;src.connect(tmp.destination);src.start(0);setTimeout(()=>tmp.close(),500);}catch(e){}
-  if(audioCtx&&audioCtx.state==='suspended')audioCtx.resume().catch(()=>{});
-  document.querySelectorAll('audio[data-peer]').forEach(a=>{a.play().catch(()=>{});});
+  try{
+    const tmp=new(window.AudioContext||window.webkitAudioContext)();
+    const buf=tmp.createBuffer(1,1,22050);
+    const src=tmp.createBufferSource();
+    src.buffer=buf;src.connect(tmp.destination);src.start(0);
+    setTimeout(()=>tmp.close(),500);
+  }catch(e){}
+  if(audioCtx&&audioCtx.state==='suspended'){
+    audioCtx.resume().catch(()=>{});
+  }
+  // تشغيل جميع عناصر الصوت الموجودة
+  document.querySelectorAll('audio[data-peer]').forEach(a=>{
+    a.muted=false;
+    if(isDeafened)a.muted=true;
+    a.play().catch(()=>{});
+  });
 }
-document.addEventListener('touchstart',unlockAudioContext,{once:true,passive:true});
-document.addEventListener('click',unlockAudioContext,{once:true});
+// استمع لجميع أنواع التفاعل
+['touchstart','touchend','click','keydown','mousedown'].forEach(ev=>{
+  document.addEventListener(ev,unlockAudioContext,{once:true,passive:true});
+});
 
 /* ════ VOICE CHANNEL ════ */
 function joinVoiceChannel(channelId){
@@ -1073,14 +1150,38 @@ function joinVoiceChannel(channelId){
 
 /* ════ AUDIO ENGINE ════ */
 async function startLocalAudio(){
+  if(localStream){
+    // إذا كان المايك موجوداً بالفعل، استخدمه مباشرة
+    applyMicState();
+    return;
+  }
   try{
-    if(!localStream){
-      localStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:false,autoGainControl:false,channelCount:1,sampleRate:48000,latency:0.01},video:false});
-      buildDiscordAudioChain(localStream);applyMicState();toast('🎙️ جودة صوت عالية مفعّلة ✨');
-    }
+    // قيود محسّنة للجوال والكمبيوتر
+    const constraints={
+      audio:{
+        echoCancellation:true,
+        noiseSuppression:false, // نحن نعالج الضوضاء يدوياً
+        autoGainControl:false,
+        channelCount:1,
+        sampleRate:48000,
+      },
+      video:false
+    };
+    localStream=await navigator.mediaDevices.getUserMedia(constraints);
+    buildDiscordAudioChain(localStream);
+    applyMicState();
+    toast('🎙️ جودة صوت عالية مفعّلة ✨');
   }catch(e){
-    try{localStream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});buildDiscordAudioChain(localStream);applyMicState();toast('🎙️ مايك متصل (وضع متوافق)');}
-    catch(e2){toast('❌ تعذر الوصول للمايك: '+e2.message);}
+    // محاولة ثانية بقيود بسيطة (Fallback للجوال)
+    try{
+      localStream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+      buildDiscordAudioChain(localStream);
+      applyMicState();
+      toast('🎙️ مايك متصل (وضع متوافق)');
+    }catch(e2){
+      toast('❌ تعذر الوصول للمايك: '+e2.message);
+      console.error('[Audio] getUserMedia failed:',e2);
+    }
   }
 }
 
@@ -1136,10 +1237,16 @@ function getStreamForPeer(){
   return null;
 }
 
-/* ════ startCall — الإصلاح الجوهري ════ */
+/* ════ startCall — إصلاح شامل ════ */
 function startCall(targetId,isInit){
-  // أغلق الاتصال القديم لو موجود
+  // منع الاتصال المزدوج: لو الاتصال موجود ويعمل، لا تعيد
   if(peers[targetId]){
+    const st=peers[targetId].connectionState||peers[targetId].iceConnectionState;
+    if(st==='connected'||st==='completed'){
+      console.log('[WebRTC] Already connected to',targetId,'skipping');
+      return peers[targetId];
+    }
+    // أغلق الاتصال القديم
     try{if(peers[targetId]._audioEl){peers[targetId]._audioEl.srcObject=null;peers[targetId]._audioEl.remove();}peers[targetId].close();}catch(e){}
     delete peers[targetId];
   }
@@ -1148,6 +1255,7 @@ function startCall(targetId,isInit){
     iceServers:[
       {urls:'stun:stun.l.google.com:19302'},
       {urls:'stun:stun1.l.google.com:19302'},
+      {urls:'stun:stun2.l.google.com:19302'},
       {urls:'stun:stun.cloudflare.com:3478'},
       {urls:'turn:openrelay.metered.ca:80',username:'openrelayproject',credential:'openrelayproject'},
       {urls:'turn:openrelay.metered.ca:443',username:'openrelayproject',credential:'openrelayproject'},
@@ -1155,69 +1263,124 @@ function startCall(targetId,isInit){
     ],
     iceCandidatePoolSize:10,
     sdpSemantics:'unified-plan',
+    bundlePolicy:'max-bundle',
+    rtcpMuxPolicy:'require',
   };
 
   const pc=new RTCPeerConnection(iceConfig);
   peers[targetId]=pc;
 
-  // ✅ استخدم addTransceiver بدل addTrack — أكثر موثوقية
+  // أضف الـ track الصوتي
   const stream=getStreamForPeer();
   if(stream){
     const track=stream.getAudioTracks()[0];
     if(track){
-      pc.addTransceiver(track,{direction:'sendrecv',streams:[stream]});
+      try{
+        // استخدم addTrack أولاً (أكثر توافقاً مع الجوال)
+        pc.addTrack(track,stream);
+      }catch(e){
+        try{pc.addTransceiver(track,{direction:'sendrecv',streams:[stream]});}catch(e2){console.warn('[WebRTC] addTrack/Transceiver failed',e2);}
+      }
     }
   }else{
-    // لو ما في stream بعد، أضف transceiver للاستقبال على الأقل
     pc.addTransceiver('audio',{direction:'recvonly'});
     console.warn('[WebRTC] No local stream yet for peer',targetId);
   }
 
-  pc.onicecandidate=e=>{if(e.candidate)socket.emit('ice',{to:targetId,candidate:e.candidate});};
-  pc.oniceconnectionstatechange=()=>console.log(`[ICE] ${targetId}: ${pc.iceConnectionState}`);
+  pc.onicecandidate=e=>{
+    if(e.candidate&&socket)socket.emit('ice',{to:targetId,candidate:e.candidate});
+  };
 
-  // ✅ استقبال الصوت — بدون AudioContext إضافي (يسبب مشاكل)
+  pc.oniceconnectionstatechange=()=>{
+    const s=pc.iceConnectionState;
+    console.log(`[ICE] ${targetId}: ${s}`);
+    if(s==='failed'){
+      console.warn('[ICE] Failed, restarting ICE for',targetId);
+      try{pc.restartIce();}catch(_){}
+    }
+    if(s==='disconnected'){
+      // انتظر قليلاً ثم أعد الاتصال إن ظل منقطعاً
+      setTimeout(()=>{
+        if(pc.iceConnectionState==='disconnected'||pc.iceConnectionState==='failed'){
+          console.warn('[ICE] Still disconnected, restarting...');
+          try{pc.restartIce();}catch(_){}
+        }
+      },4000);
+    }
+  };
+
+  // ✅ استقبال الصوت — أفضل توافق مع الجوال والكمبيوتر
   pc.ontrack=e=>{
     if(e.track.kind!=='audio')return;
-    console.log('[WebRTC] Got audio track from',targetId);
+    console.log('[WebRTC] Got audio track from',targetId,'readyState:',e.track.readyState);
 
     // أزل أي audio قديم
-    document.querySelectorAll(`audio[data-peer="${targetId}"]`).forEach(a=>{a.srcObject=null;a.remove();});
+    document.querySelectorAll(`audio[data-peer="${targetId}"]`).forEach(a=>{a.pause();a.srcObject=null;a.remove();});
 
-    const audioStream=e.streams[0]||new MediaStream([e.track]);
+    const audioStream=e.streams&&e.streams[0]?e.streams[0]:new MediaStream([e.track]);
     const audio=document.createElement('audio');
     audio.autoplay=true;
     audio.playsinline=true;
+    audio.setAttribute('webkit-playsinline','true'); // iOS Safari
     audio.volume=1.0;
     audio.setAttribute('data-peer',targetId);
     audio.srcObject=audioStream;
     document.body.appendChild(audio);
 
-    audio.play().catch(()=>{
-      const resume=()=>{audio.play().catch(()=>{});document.removeEventListener('click',resume);document.removeEventListener('touchstart',resume);};
-      document.addEventListener('click',resume,{once:true});
-      document.addEventListener('touchstart',resume,{once:true,passive:true});
-    });
+    // ضمان التشغيل — مهم جداً على الجوال
+    const tryPlay=()=>{
+      if(isDeafened){audio.muted=true;return;}
+      audio.muted=false;
+      const p=audio.play();
+      if(p&&typeof p.then==='function'){
+        p.catch(err=>{
+          console.warn('[Audio] autoplay blocked:',err.message);
+          // إضافة listener للتشغيل عند أي تفاعل
+          const resume=()=>{
+            audio.play().catch(()=>{});
+            document.removeEventListener('click',resume);
+            document.removeEventListener('touchstart',resume);
+            document.removeEventListener('touchend',resume);
+          };
+          document.addEventListener('click',resume,{once:true});
+          document.addEventListener('touchstart',resume,{once:true,passive:true});
+          document.addEventListener('touchend',resume,{once:true,passive:true});
+        });
+      }
+    };
+    tryPlay();
 
-    if(isDeafened)audio.muted=true;
+    // إعادة المحاولة بعد ثانية (مشاكل الجوال)
+    setTimeout(tryPlay,1000);
+
+    e.track.onunmute=()=>{console.log('[Audio] track unmuted from',targetId);tryPlay();};
+    e.track.onended=()=>{console.log('[Audio] track ended from',targetId);};
+
     pc._audioEl=audio;
   };
 
   pc.onconnectionstatechange=()=>{
-    console.log(`[WebRTC] ${targetId} => ${pc.connectionState}`);
-    if(pc.connectionState==='failed'){try{pc.restartIce();}catch(_){}}
-    if(pc.connectionState==='closed'){if(pc._audioEl){pc._audioEl.srcObject=null;pc._audioEl.remove();}delete peers[targetId];}
+    const s=pc.connectionState;
+    console.log(`[WebRTC] ${targetId} => ${s}`);
+    if(s==='failed'){
+      console.warn('[WebRTC] Connection failed for',targetId,'- restarting ICE');
+      try{pc.restartIce();}catch(_){}
+    }
+    if(s==='closed'){
+      if(pc._audioEl){pc._audioEl.srcObject=null;pc._audioEl.remove();}
+      delete peers[targetId];
+    }
   };
 
-  // ✅ isInit: نرسل الـ offer يدوياً
+  // ✅ isInit: نرسل الـ offer
   if(isInit){
     setTimeout(async()=>{
-      if(!peers[targetId]||peers[targetId].signalingState!=='stable')return;
+      if(!peers[targetId]||peers[targetId].signalingState==='closed')return;
       try{
         const offer=await pc.createOffer({offerToReceiveAudio:true,voiceActivityDetection:false});
         offer.sdp=forceOpusMaxQuality(offer.sdp);
         await pc.setLocalDescription(offer);
-        socket.emit('offer',{to:targetId,offer:pc.localDescription});
+        if(socket)socket.emit('offer',{to:targetId,offer:pc.localDescription});
         console.log('[WebRTC] Sent offer to',targetId);
       }catch(err){console.error('[WebRTC] createOffer failed:',err);}
     },200);
@@ -1312,7 +1475,14 @@ function applyMicState(){
 }
 
 function applyDeafState(){
-  document.querySelectorAll('audio[data-peer]').forEach(a=>{a.muted=isDeafened;if(!isDeafened)a.play().catch(()=>{});});
+  document.querySelectorAll('audio[data-peer]').forEach(a=>{
+    a.muted=isDeafened;
+    if(!isDeafened){
+      a.muted=false;
+      const p=a.play();
+      if(p&&typeof p.then==='function')p.catch(()=>{});
+    }
+  });
   document.getElementById('deaf-btn').classList.toggle('muted-st',isDeafened);document.getElementById('deaf-btn').textContent=isDeafened?'🔕':'🔊';
   const b2=document.getElementById('vc-deaf-btn');if(b2){b2.classList.toggle('deafened',isDeafened);b2.textContent=isDeafened?'🔕':'🔊';}
 }
